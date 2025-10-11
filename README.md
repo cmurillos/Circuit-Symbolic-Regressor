@@ -168,7 +168,7 @@ Generate all topologically distinct circuits with up to N components.
 Find best-fitting circuit topology.
 
 **Parameters:**
-- `t` (np.ndarray): Angular frequencies [rad/s]
+- `w` (np.ndarray): Angular frequencies [rad/s]
 - `Z` (np.ndarray): Complex impedances [Ω]
 - `N` (int): Maximum components to consider
 - Bounds: Component value search ranges
@@ -238,12 +238,12 @@ MIT License - see LICENSE file for details
 
 ## Citation
 
-If you use this library in your research, please cite:
+If you use this library in your research, please cite: ...
 
 ```bibtex
 @software{symbolic_circuits,
   title = {Symbolic Circuits: A Python Library for Circuit Analysis},
-  author = {Your Name},
+  author = {cmurillos},
   year = {2025},
-  url = {https://github.com/yourusername/symbolic_circuits}
+  url = {https://github.com/cmurillos}
 }
