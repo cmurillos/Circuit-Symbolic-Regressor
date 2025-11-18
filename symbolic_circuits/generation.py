@@ -6,7 +6,7 @@ with a given number of components and checking topological equivalence.
 """
 
 from typing import List, Set
-from itertools import groupby, permutations, product
+from itertools import groupby, permutations, product, combinations
 
 
 # Base circuit elements
@@ -159,7 +159,7 @@ def permutaciones(cir: str) -> List[str]:
     return permutaciones_list
 
 
-def G_next(G: List[str]) -> List[str]:
+def G_next(G: List[str], mix=False) -> List[str]:
     """
     Generate next generation of circuits by adding one component.
     
@@ -198,10 +198,23 @@ def G_next(G: List[str]) -> List[str]:
             if (not _same_class('p', cir, elem)) and set(G_next_list).isdisjoint(permutaciones(cir_paralelo)):
                 G_next_list += [cir_paralelo]
     
-    return G_next_list
+    if not mix: return G_next
+
+    G_next_mix = G_next.copy()
+    for cir_1, cir_2 in combinations(G_next, 2):
+      Z11, Z12 = _predecessors(cir_1)
+      Z21, Z22 = _predecessors(cir_2)
+      op1 = cir_1[0]
+      op2 = cir_2[0]
+  
+      if not ((op1 == op2 == 's') and (Z11 == Z21 or Z11 == Z22 or Z12 == Z21 or Z12 == Z22)): 
+        G_next_mix += ['s(' + cir_1 + ',' + cir_2 + ')']
+      if not ((op1 == op2 == 'p') and (Z11 == Z21 or Z11 == Z22 or Z12 == Z21 or Z12 == Z22)): 
+        G_next_mix += ['p(' + cir_1 + ',' + cir_2 + ')']
+    return G_next_mix
 
 
-def N_generations(N: int) -> List[str]:
+def N_generations(N: int, mix=False) -> List[str]:
     """
     Generate all topologically distinct circuits up to N components.
     
@@ -222,8 +235,8 @@ def N_generations(N: int) -> List[str]:
         The number of circuits grows exponentially with N:
         - N=1: 3 circuits
         - N=2: 6 circuits  
-        - N=3: ~20 circuits
-        - N=4: ~60 circuits
+        - N=3: 367 circuits
+        - N=4: 4080401 circuits
     
     Example:
         >>> circuits = N_generations(2)
@@ -248,4 +261,47 @@ def N_generations(N: int) -> List[str]:
     for gen in temp:
         N_gen += gen
     
-    return N_gen
+    for cir in gen: 
+      num_s = cir.count('s')
+      num_p = cir.count('p')
+      if (num_s==0 and num_p>2) or (num_p==0 and num_s>2): 
+        N_gen.remove(cir)
+    return sorted(N_gen, key=lambda s: (len(s), s))
+
+def mutation_matrix(N, mix=False):
+    """
+    Generate a mutation matrix representing a directed graph based on substring 
+    relationships between circuits.
+
+    Parameters
+    ----------
+    N : int
+        Number of generations to produce through N_generations().
+    mix : bool, optional
+        Controls whether mixing is applied in the generation process.
+
+    Returns
+    -------
+    numpy.ndarray
+        A k x k adjacency matrix M, where k is the number of generated circuits.
+        M[i, j] = 1 if circuit i is a substring of circuit j, otherwise 0.
+    """
+
+    # Generate a list of circuit strings
+    circuits = N_generations(N, mix)
+
+    # Actual number of circuits
+    k = len(circuits)
+
+    # Initialize a k x k matrix with zeros
+    M = np.zeros((k, k))
+
+    # Fill the matrix: M[i, j] = 1 when circuits[i] is contained within circuits[j]
+    for i in range(k):
+        for j in range(k):
+            if circuits[i] in circuits[j]:
+                M[i, j] = 1
+            else:
+                M[i, j] = 0
+
+    return M
