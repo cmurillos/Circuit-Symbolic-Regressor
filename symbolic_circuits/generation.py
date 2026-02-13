@@ -5,6 +5,7 @@ This module provides functions for generating all possible circuit topologies
 with a given number of components and checking topological equivalence.
 """
 
+import numpy as np
 from typing import List, Set
 from itertools import groupby, permutations, product, combinations
 
@@ -198,10 +199,10 @@ def G_next(G: List[str], mix=False) -> List[str]:
             if (not _same_class('p', cir, elem)) and set(G_next_list).isdisjoint(permutaciones(cir_paralelo)):
                 G_next_list += [cir_paralelo]
     
-    if not mix: return G_next
+    if not mix: return G_next_list
 
-    G_next_mix = G_next.copy()
-    for cir_1, cir_2 in combinations(G_next, 2):
+    G_next_mix = G_next_list.copy()
+    for cir_1, cir_2 in combinations(G_next_list, 2):
       Z11, Z12 = _predecessors(cir_1)
       Z21, Z22 = _predecessors(cir_2)
       op1 = cir_1[0]

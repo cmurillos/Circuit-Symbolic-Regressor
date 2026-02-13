@@ -14,8 +14,8 @@ angular_frequencies = np.linspace(1, 1e7, 100)
 # Ideal impedance
 impedance_ideal = cir.rational_expression([C1, L1, R1, R2], angular_frequencies)
 
-# Parameter fitting
-params, error = cir.fit(
+# Parameter fitting (using fit_nyquist for complex-plane CNLS)
+params, error = cir.fit_nyquist(
     angular_frequencies, impedance_ideal,
     C_bounds=(1e-6, 1e0),
     L_bounds=(1e-6, 1e0),

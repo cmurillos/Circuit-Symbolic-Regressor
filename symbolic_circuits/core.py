@@ -353,119 +353,213 @@ class symbolic_circuit:
         optimized_function.max_indices = max_indices
         return optimized_function
 
-    def fit(self, 
-            W: np.ndarray, 
-            Z: np.ndarray, 
-            global_tries: int = 1,
-            C_bounds: Tuple[float, float] = (1e-12, 1e-3),
-            L_bounds: Tuple[float, float] = (1e-6, 1e-3),
-            R_bounds: Tuple[float, float] = (1.0, 1000.0)) -> Tuple[np.ndarray, float]:
+    def _build_bounds(self,
+                      C_bounds: Tuple[float, float],
+                      L_bounds: Tuple[float, float],
+                      R_bounds: Tuple[float, float]) -> List[Tuple[float, float]]:
         """
-        Fit circuit parameters to experimental impedance data using global optimization.
-        
-        Uses a two-phase approach:
-        1. Global search with SHGO (Simplicial Homology Global Optimization)
-        2. Local refinement with Nelder-Mead simplex method
-        
-        The objective function minimizes the supremum norm (L∞) of the error
-        after AAA rational approximation of the experimental data.
-        
-        Parameters:
-            W (np.ndarray): Angular frequency array [rad/s], shape (n,)
-            Z (np.ndarray): Complex impedance measurements [Ω], shape (n,)
-            global_tries (int): Number of random restarts for global optimization (default: 1)
-            C_bounds (Tuple[float, float]): Capacitance bounds [F] (default: 1pF to 1mF)
-            L_bounds (Tuple[float, float]): Inductance bounds [H] (default: 1µH to 1mH)
-            R_bounds (Tuple[float, float]): Resistance bounds [Ω] (default: 1Ω to 1kΩ)
-        
-        Returns:
-            Tuple[np.ndarray, float]:
-                - params (np.ndarray): Optimal component values in order of .symbols
-                - error (float): Final supremum norm error ||Z_exp - Z_model||_∞
-        
-        Raises:
-            ValueError: If W and Z have different lengths
-        
-        Example:
-            >>> circuit = symbolic_circuit("s(R,p(L,C))")
-            >>> params, error = circuit.fit(frequencies, impedances, global_tries=5)
-            >>> print(f"R={params[0]:.2f}Ω, L={params[1]:.2e}H, C={params[2]:.2e}F")
-        """
-        from scipy.optimize import minimize, shgo
-        from scipy.interpolate import AAA
-        
-        f = self.rational_expression
-        W_array = np.asarray(W, dtype=np.float64)
-        Z_array = np.asarray(Z, dtype=np.complex128)
-        
-        # AAA rational approximation for noise reduction
-        r_aaa = AAA(W_array, Z_array)
+        Build parameter bounds list from component-type bounds.
 
+        Parameters:
+            C_bounds: (min, max) for capacitors [F]
+            L_bounds: (min, max) for inductors [H]
+            R_bounds: (min, max) for resistors [Ohm]
+
+        Returns:
+            List of (lower, upper) tuples, one per symbolic parameter.
+        """
+        default_bounds = {'R': R_bounds, 'L': L_bounds, 'C': C_bounds}
+        return [default_bounds.get(sym[0], (1e-10, 1e3))
+                for sym in self.rational_expression.symbols]
+
+    def _fit_common(self,
+                    W: np.ndarray,
+                    Z: np.ndarray,
+                    bounds: List[Tuple[float, float]],
+                    de_scalar_fn: Callable,
+                    ls_residual_fn: Callable,
+                    de_kwargs: dict) -> Tuple[np.ndarray, float]:
+        """
+        Two-phase fitting engine shared by fit_norm and fit_nyquist.
+
+        Phase 1 -- differential_evolution (global):
+            Explores the full parameter space stochastically.
+        Phase 2 -- least_squares with Trust Region Reflective (local):
+            Refines the DE solution to high precision using gradient info.
+
+        Parameters:
+            W: Angular frequency array [rad/s], shape (n,)
+            Z: Complex impedance measurements, shape (n,)
+            bounds: Per-parameter (lower, upper) bounds.
+            de_scalar_fn: Scalar objective for differential_evolution.
+                          Signature: f(params) -> float
+            ls_residual_fn: Vector residual for least_squares.
+                            Signature: f(params) -> ndarray of shape (m,)
+            de_kwargs: Extra keyword arguments forwarded to
+                       scipy.optimize.differential_evolution.
+
+        Returns:
+            Tuple of (optimal_params, error) where error is
+            max|Z_exp - Z_model| (supremum norm).
+        """
+        from scipy.optimize import differential_evolution, least_squares
+
+        # Phase 1: global search with differential evolution
+        merged_de = dict(
+            seed=42,
+            tol=1e-8,
+            maxiter=1000,
+            polish=False,
+            init='sobol',
+            mutation=(0.5, 1.5),
+            recombination=0.9,
+            popsize=20,
+        )
+        merged_de.update(de_kwargs or {})
+
+        result_de = differential_evolution(
+            func=de_scalar_fn,
+            bounds=bounds,
+            **merged_de,
+        )
+
+        # Phase 2: local refinement with Trust Region Reflective
+        lower = [b[0] for b in bounds]
+        upper = [b[1] for b in bounds]
+
+        result_ls = least_squares(
+            fun=ls_residual_fn,
+            x0=result_de.x,
+            bounds=(lower, upper),
+            method='trf',
+            ftol=1e-12,
+            xtol=1e-12,
+            gtol=1e-12,
+            max_nfev=50000,
+        )
+
+        # Final error: supremum norm |Z_exp - Z_model|
+        f = self.rational_expression
+        W_arr = np.asarray(W, dtype=np.float64)
+        Z_arr = np.asarray(Z, dtype=np.complex128)
+        Z_model = f(result_ls.x, W_arr)
+        error = float(np.max(np.abs(Z_arr - Z_model)))
+
+        return result_ls.x, error
+
+    # ------------------------------------------------------------------
+    # Public fitting methods
+    # ------------------------------------------------------------------
+
+    def fit_norm(self,
+                 W: np.ndarray,
+                 Z: np.ndarray,
+                 C_bounds: Tuple[float, float] = (1e-12, 1e-3),
+                 L_bounds: Tuple[float, float] = (1e-6, 1e-3),
+                 R_bounds: Tuple[float, float] = (1.0, 1000.0),
+                 de_kwargs: dict = None) -> Tuple[np.ndarray, float]:
+        """
+        Fit circuit parameters by minimising the absolute magnitude error.
+
+        Objective (per frequency point):
+            r_i = |Z_model(w_i)| - |Z_exp(w_i)|
+
+        Uses differential_evolution (global) followed by least_squares/trf
+        (local) for high-precision refinement.
+
+        Parameters:
+            W: Angular frequency array [rad/s], shape (n,)
+            Z: Complex impedance measurements, shape (n,)
+            C_bounds: Capacitance bounds [F] (default 1 pF -- 1 mF)
+            L_bounds: Inductance bounds [H] (default 1 uH -- 1 mH)
+            R_bounds: Resistance bounds [Ohm] (default 1 -- 1000)
+            de_kwargs: Extra kwargs forwarded to differential_evolution.
+
+        Returns:
+            (params, error):
+                params -- optimal component values, same order as .symbols
+                error  -- max|Z_exp - Z_model| (supremum complex norm)
+        """
+        f = self.rational_expression
         num_params = len(f.symbols)
         if num_params == 0:
             return np.array([]), 0.0
 
-        # Set bounds based on component type
-        default_bounds = {'R': R_bounds, 'L': L_bounds, 'C': C_bounds}
-        bounds = [default_bounds.get(symbol[0], (1e-10, 1e3)) for symbol in f.symbols]
+        W_arr = np.asarray(W, dtype=np.float64)
+        Z_arr = np.asarray(Z, dtype=np.complex128)
+        Z_mag = np.abs(Z_arr)
+        bounds = self._build_bounds(C_bounds, L_bounds, R_bounds)
 
-        def objective_supremum(params: np.ndarray) -> float:
-            """
-            Supremum norm objective: max|Z_exp(ω) - Z_model(ω)|
-            
-            Parameters:
-                params (np.ndarray): Component values
-            
-            Returns:
-                float: Maximum absolute error across all frequencies
-            """
+        def de_scalar(params):
             try:
-                Z_model = f(params, W_array)
-                Z_exp = r_aaa(W_array)
-                return np.max(np.abs(Z_exp - Z_model))
-            except:
-                return 1e10
+                Z_m = f(params, W_arr)
+                return float(np.sum((np.abs(Z_m) - Z_mag) ** 2))
+            except Exception:
+                return 1e20
 
-        # Global optimization with multiple restarts
-        best_result = None
-        best_error = np.inf
+        def ls_residual(params):
+            try:
+                Z_m = f(params, W_arr)
+                return np.abs(Z_m) - Z_mag
+            except Exception:
+                return np.full_like(Z_mag, 1e10)
 
-        for trial in range(global_tries):
-            result = shgo(
-                func=objective_supremum,
-                bounds=bounds,
-                sampling_method='simplicial',
-                n=10000,
-                iters=5,
-                minimizer_kwargs={
-                    'method': 'Nelder-Mead',
-                    'options': {
-                        'maxiter': 2000,
-                        'maxfev': 20000,
-                        'xatol': 1e-10,
-                        'fatol': 1e-10,
-                        'adaptive': True,
-                        'disp': False
-                    }
-                },
-                options={
-                    'disp': True,
-                    'sampling_method': 'simplicial'
-                }
-            )
+        return self._fit_common(W_arr, Z_arr, bounds, de_scalar, ls_residual, de_kwargs)
 
-            if result.fun < best_error:
-                best_error = result.fun
-                best_result = result
+    def fit_nyquist(self,
+                    W: np.ndarray,
+                    Z: np.ndarray,
+                    C_bounds: Tuple[float, float] = (1e-12, 1e-3),
+                    L_bounds: Tuple[float, float] = (1e-6, 1e-3),
+                    R_bounds: Tuple[float, float] = (1.0, 1000.0),
+                    de_kwargs: dict = None) -> Tuple[np.ndarray, float]:
+        """
+        Fit circuit parameters in the complex (Nyquist) plane.
 
-        print(f"Global optimization error: {result.fun}")
-        
-        # Local refinement
-        result_local = minimize(
-            fun=objective_supremum,
-            x0=best_result.x,
-            method='Nelder-Mead',
-            options={'maxiter': 100000, 'xatol': 1e-12, 'fatol': 1e-12, 'adaptive': True}
-        )
-        
-        return result_local.x, result_local.fun
+        Residual vector (length 2n):
+            r = [Re(Z_model) - Re(Z_exp),  Im(Z_model) - Im(Z_exp)]
+
+        This gives the least_squares optimizer separate leverage on both
+        the real and imaginary parts and is the standard CNLS approach
+        used in impedance spectroscopy.
+
+        Parameters:
+            W: Angular frequency array [rad/s], shape (n,)
+            Z: Complex impedance measurements, shape (n,)
+            C_bounds: Capacitance bounds [F] (default 1 pF -- 1 mF)
+            L_bounds: Inductance bounds [H] (default 1 uH -- 1 mH)
+            R_bounds: Resistance bounds [Ohm] (default 1 -- 1000)
+            de_kwargs: Extra kwargs forwarded to differential_evolution.
+
+        Returns:
+            (params, error):
+                params -- optimal component values, same order as .symbols
+                error  -- max|Z_exp - Z_model| (supremum complex norm)
+        """
+        f = self.rational_expression
+        num_params = len(f.symbols)
+        if num_params == 0:
+            return np.array([]), 0.0
+
+        W_arr = np.asarray(W, dtype=np.float64)
+        Z_arr = np.asarray(Z, dtype=np.complex128)
+        bounds = self._build_bounds(C_bounds, L_bounds, R_bounds)
+
+        re_exp = Z_arr.real
+        im_exp = Z_arr.imag
+
+        def de_scalar(params):
+            try:
+                Z_m = f(params, W_arr)
+                return float(np.sum((Z_m.real - re_exp) ** 2 + (Z_m.imag - im_exp) ** 2))
+            except Exception:
+                return 1e20
+
+        def ls_residual(params):
+            try:
+                Z_m = f(params, W_arr)
+                return np.concatenate([Z_m.real - re_exp, Z_m.imag - im_exp])
+            except Exception:
+                return np.full(2 * len(W_arr), 1e10)
+
+        return self._fit_common(W_arr, Z_arr, bounds, de_scalar, ls_residual, de_kwargs)

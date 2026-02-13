@@ -18,15 +18,18 @@ License: MIT
 
 from .core import symbolic_circuit
 from .generation import N_generations, G_next, permutaciones
-from .fitting import find_nearest_circuit
+from .fitting import find_nearest_circuit, find_nearest_circuit_brute
+from .generation import mutation_matrix
 from .preprocessing import select_train_data
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 __all__ = [
     'symbolic_circuit',
     'N_generations',
     'G_next',
     'permutaciones',
+    'mutation_matrix',
     'find_nearest_circuit',
-    'select_train_data'
+    'find_nearest_circuit_brute',
+    'select_train_data',
 ]
