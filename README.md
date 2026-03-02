@@ -1,249 +1,120 @@
 # Symbolic Circuits
 
-A Python library for symbolic analysis and parameter extraction of electrical circuits using symbolic mathematics and global optimization.
+Automatic identification of equivalent-circuit models from impedance spectroscopy data.
 
-## Features
-
-- **Symbolic Circuit Analysis**: Parse circuit topology strings and generate symbolic impedance expressions
-- **Automatic Circuit Generation**: Generate all topologically distinct circuits with N components
-- **Parameter Fitting**: Extract component values from experimental impedance data using global optimization
-- **Data Preprocessing**: Smooth and simplify noisy impedance measurements
-- **Model Selection**: Automatically find the best-fitting circuit topology
+Given a complex impedance spectrum **Z(w)**, the library generates all topologically distinct RLC circuits up to *N* components, fits each one, and ranks them by error -- returning both the best topology and its component values.
 
 ## Installation
 
-### From PyPI (when published)
+```bash
+pip install git+https://github.com/cmurillos/Circuit-Symbolic-Regressor.git
+```
 
-\`\`\`bash
-pip install symbolic_circuits
-\`\`\`
+## How it works
 
-### From source
+1. **Circuit generation** -- enumerates every unique series/parallel RLC topology with up to *N* elements (`N_generations`).
+2. **Symbolic impedance** -- parses each topology string into a rational function Z(w) = P(w)/Q(w) via SymPy and compiles a fast NumPy evaluator.
+3. **Parameter fitting** -- two methods, chooseable per use-case:
+   - `fit_nyquist` -- CNLS on Re/Im residuals (standard EIS approach).
+   - `fit_norm` -- minimises absolute |Z| error (Bode-oriented).
+   
+   Both use `differential_evolution` (global) followed by `least_squares` with Trust Region Reflective (local).
+4. **Tree search** -- `find_nearest_circuit` builds a containment tree from the mutation matrix and performs BFS with branch-and-bound pruning, searching from simple to complex and skipping subtrees that cannot beat the current best.
 
-\`\`\`bash
-git clone https://github.com/yourusername/symbolic_circuits.git
-cd symbolic_circuits
-pip install -e .
-\`\`\`
+## Quick start
 
-### For Google Colab
-
-\`\`\`python
-# Install directly from GitHub
-!pip install git+https://github.com/yourusername/symbolic_circuits.git
-
-# Or upload the package and install locally
-!pip install symbolic_circuits-1.0.0-py3-none-any.whl
-\`\`\`
-
-## Quick Start
-
-### Basic Circuit Analysis
-
-\`\`\`python
+```python
 import numpy as np
-from symbolic_circuits import symbolic_circuit
+from symbolic_circuits import symbolic_circuit, find_nearest_circuit
 
-# Define a circuit: R in series with parallel LC
-circuit = symbolic_circuit("s(R,p(L,C))")
+# --- Synthetic data from a known circuit ---
+cir = symbolic_circuit("s(R,p(C,R))")
+omega = 2 * np.pi * np.logspace(0, 5, 100)
+Z_data = cir.rational_expression([1e-5, 50.0, 200.0], omega)
 
-# Generate impedance values
-frequencies = np.logspace(0, 6, 100)  # 1 Hz to 1 MHz
-omega = 2 * np.pi * frequencies
+# --- Recover the topology automatically ---
+results = find_nearest_circuit(
+    omega, Z_data, N=2,
+    fit_mode='nyquist',
+    verbose=True,
+)
+best_circuit, best_params, best_error = results[0]
+print(best_circuit, best_params, best_error)
+```
 
-# Evaluate with specific component values: R=100Ω, L=1mH, C=1µF
-params = [100, 1e-3, 1e-6]
-Z = circuit.rational_expression(params, omega)
+## Circuit notation
 
-print(f"Impedance at 1kHz: {Z[50]:.2f} Ω")
-\`\`\`
+| String | Meaning |
+|---|---|
+| `R` | Resistor |
+| `L` | Inductor |
+| `C` | Capacitor |
+| `s(A,B)` | A in series with B |
+| `p(A,B)` | A in parallel with B |
 
-### Parameter Fitting
+Nest freely: `s(R,p(L,s(R,C)))`.
 
-\`\`\`python
-from symbolic_circuits import symbolic_circuit
-import numpy as np
+## API reference
 
-# Experimental data
-frequencies = np.logspace(0, 6, 100)
-omega = 2 * np.pi * frequencies
-Z_measured = measure_impedance(frequencies)  # Your measurement function
+### `symbolic_circuit(circuit_str)`
 
-# Fit circuit model to data
-circuit = symbolic_circuit("s(R,p(L,C))")
-params, error = circuit.fit(omega, Z_measured, global_tries=5)
+Core class. Parses the topology and exposes:
 
-print(f"Fitted parameters: R={params[0]:.2f}Ω, L={params[1]:.2e}H, C={params[2]:.2e}F")
-print(f"Fitting error: {error:.2e}")
-\`\`\`
+| Attribute / Method | Description |
+|---|---|
+| `.circuit` | Original topology string |
+| `.rational_expression(params, w)` | Evaluate Z(w) numerically |
+| `.rational_expression.symbols` | Ordered list of parameter names |
+| `.complex_expression` | SymPy symbolic Z(w) |
+| `.fit_nyquist(W, Z, ...)` | Fit Re/Im residuals (CNLS) |
+| `.fit_norm(W, Z, ...)` | Fit \|Z\| residuals |
 
-### Automatic Model Selection
+Both `fit_*` methods accept `C_bounds`, `L_bounds`, `R_bounds`, and `de_kwargs` (forwarded to `differential_evolution`). They return `(params, error)`.
 
-\`\`\`python
-from symbolic_circuits import find_nearest_circuit, select_train_data
-import numpy as np
+### `find_nearest_circuit(t, Z, N=3, ...)`
 
-# Preprocess noisy data
-omega_clean, Z_clean = select_train_data(omega, Z_measured, 
-                                         tolerance=0.05, 
-                                         smooth_window=11)
+Branch-and-bound tree search over all topologies up to *N* generations. Key parameters:
 
-# Find best circuit topology (up to 3 components)
-results = find_nearest_circuit(omega_clean, Z_clean, N=3)
+| Parameter | Default | Description |
+|---|---|---|
+| `fit_mode` | `'nyquist'` | `'nyquist'` or `'norm'` |
+| `pruning_factor` | `2.0` | Subtree pruned when parent error > factor * best |
+| `verbose` | `False` | Print progress |
 
-# Display top 3 models
-for i, (circuit, params, error) in enumerate(results[:3]):
-    print(f"{i+1}. Circuit: {circuit}")
-    print(f"   Error: {error:.2e}")
-    print(f"   Parameters: {params}\n")
-\`\`\`
+Returns a list of `[circuit_str, params, error]` sorted by ascending error.
 
-### Generate All Circuit Topologies
+### `find_nearest_circuit_brute(...)`
 
-\`\`\`python
-from symbolic_circuits import N_generations
+Same interface, no pruning. Useful as a reference baseline.
 
-# Generate all circuits with up to 3 components
-circuits = N_generations(3)
+### `N_generations(N)`
 
-print(f"Total circuits: {len(circuits)}")
-print("Examples:")
-for circuit in circuits[:5]:
-    print(f"  - {circuit}")
-\`\`\`
+Returns all distinct circuit strings with up to *N* components.
 
-## Circuit Notation
+### `mutation_matrix(N)`
 
-Circuits are represented as strings using the following notation:
+Returns the binary containment matrix M where M[i,j] = 1 iff circuit *i* is a sub-circuit of circuit *j*.
 
-- **Components**: `R` (resistor), `L` (inductor), `C` (capacitor)
-- **Series**: `s(Z1, Z2)` - series combination
-- **Parallel**: `p(Z1, Z2)` - parallel combination
+### `select_train_data(W, Z, tolerance, smooth_window)`
 
-### Examples
-
-| Circuit String | Description | Equivalent Circuit |
-|---------------|-------------|-------------------|
-| `R` | Single resistor | —[R]— |
-| `s(R,L)` | R in series with L | —[R]—[L]— |
-| `p(R,C)` | R in parallel with C | —[R∥C]— |
-| `s(R,p(L,C))` | R in series with parallel LC | —[R]—[L∥C]— |
-| `p(s(R,L),C)` | Series RL in parallel with C | —[(R—L)∥C]— |
-
-## API Reference
-
-### Core Classes
-
-#### `symbolic_circuit(circuit: str)`
-
-Main class for circuit analysis.
-
-**Parameters:**
-- `circuit` (str): Circuit topology string
-
-**Attributes:**
-- `complex_expression`: Symbolic impedance Z(ω)
-- `rational_expression`: Optimized numerical evaluation function
-- `symbols`: List of component parameter names
-
-**Methods:**
-- `fit(W, Z, global_tries=1, C_bounds=(1e-12,1e-3), L_bounds=(1e-6,1e-3), R_bounds=(1.0,1000.0))`: Fit parameters to data
-
-### Generation Functions
-
-#### `N_generations(N: int) -> List[str]`
-
-Generate all topologically distinct circuits with up to N components.
-
-**Parameters:**
-- `N` (int): Maximum number of components
-
-**Returns:**
-- List of circuit strings
-
-### Fitting Functions
-
-#### `find_nearest_circuit(t, Z, N=3, tol=0.01, C_bounds=..., L_bounds=..., R_bounds=...) -> List`
-
-Find best-fitting circuit topology.
-
-**Parameters:**
-- `w` (np.ndarray): Angular frequencies [rad/s]
-- `Z` (np.ndarray): Complex impedances [Ω]
-- `N` (int): Maximum components to consider
-- Bounds: Component value search ranges
-
-**Returns:**
-- Sorted list of [circuit, parameters, error]
-
-### Preprocessing Functions
-
-#### `select_train_data(W, Z, tolerance=0.01, smooth_window=9) -> Tuple`
-
-Smooth and simplify impedance data.
-
-**Parameters:**
-- `W` (np.ndarray): Frequencies
-- `Z` (np.ndarray): Impedances
-- `tolerance` (float): Simplification tolerance
-- `smooth_window` (int): Smoothing window size
-
-**Returns:**
-- Tuple of (W_simplified, Z_simplified)
-
-## Mathematical Background
-
-### Impedance Models
-
-The library uses symbolic mathematics to represent circuit impedances:
-
-- **Resistor**: $$Z_R = R$$
-- **Inductor**: $$Z_L = j\omega L$$
-- **Capacitor**: $$Z_C = \frac{1}{j\omega C}$$
-- **Series**: $$Z_s = Z_1 + Z_2$$
-- **Parallel**: $$Z_p = \frac{Z_1 Z_2}{Z_1 + Z_2}$$
-
-### Optimization
-
-Parameter fitting uses a two-phase approach:
-
-1. **Global Search**: SHGO (Simplicial Homology Global Optimization) with multiple restarts
-2. **Local Refinement**: Nelder-Mead simplex method
-
-The objective function minimizes the supremum norm (L∞) after AAA rational approximation:
-
-$$\min_{\theta} \max_{\omega} |Z_{\text{exp}}(\omega) - Z_{\text{model}}(\omega, \theta)|$$
+Smooths and simplifies noisy impedance data before fitting.
 
 ## Examples
 
-See the `examples/` directory for complete examples:
+See [`examples/`](examples/):
 
-- `basic_usage.py`: Simple circuit analysis
-- `parameter_fitting.py`: Fit circuit to synthetic data
-- `model_selection.py`: Automatic topology selection
-- `colab_tutorial.ipynb`: Interactive Colab notebook
+- **`basic_usage.py`** -- evaluate a circuit symbolically and numerically.
+- **`retrieve_parameters.py`** -- fit parameters of a known topology.
+- **`tree_search_example.py`** -- full pipeline: synthetic data, tree search, fit comparison, and plots.
 
-## Contributing
+## Requirements
 
-Contributions are welcome! Please:
+`numpy`, `scipy`, `sympy`, `pandas`, `shapely`.
 
-1. Fork the repository
-2. Create a feature branch
-3. Add tests for new functionality
-4. Submit a pull request
+```bash
+pip install -r requirements.txt
+```
 
 ## License
 
-MIT License - see LICENSE file for details
-
-## Citation
-
-If you use this library in your research, please cite: ...
-
-```bibtex
-@software{symbolic_circuits,
-  title = {Symbolic Circuits: A Python Library for Circuit Analysis},
-  author = {cmurillos},
-  year = {2025},
-  url = {https://github.com/cmurillos}
-}
+MIT
